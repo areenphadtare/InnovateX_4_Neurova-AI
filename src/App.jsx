@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import SyntheticEvidenceReplay from './SyntheticEvidenceReplay';
+import LiveCapture from './LiveCapture';
+import LiveVideoDemo from './LiveVideoDemo';
 import { CaseCloseout, CaseSummary, FollowUpTracker, OperativeNote, PreOpContext, ReviewQueue } from './WorkflowStages';
 import {
   Activity, AlertTriangle, ArrowLeft, Bell, CalendarDays, Check,
   ChevronDown, ChevronRight, CircleHelp, ClipboardList, Clock3,
   Eye, FileText, LayoutDashboard, Menu, MessageSquareText, Mic, MoreHorizontal,
   PackageCheck, PanelLeftClose, Play, Search, Settings, Stethoscope,
-  Upload, Users, Video, X,
+  Users, X,
 } from 'lucide-react';
 
 const patient = {
@@ -20,6 +22,7 @@ const patient = {
   anesthetist: 'Dr. N. Iyer',
 };
 const procedureDate = '2025-02-12';
+const liveApiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
 
 function dateAfterDays(dateString, days) {
   const date = new Date(`${dateString}T00:00:00`);
@@ -30,6 +33,14 @@ function dateAfterDays(dateString, days) {
 
 function localDateString(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function formatVideoOffset(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remainder = total % 60;
+  return [hours, minutes, remainder].map((value) => String(value).padStart(2, '0')).join(':');
 }
 
 function formatDate(dateString) {
@@ -158,9 +169,9 @@ function App() {
   const [chatInput, setChatInput] = useState('');
   const [notifyOpen, setNotifyOpen] = useState(false);
   const [reviewEvent, setReviewEvent] = useState(null);
-  const [mediaUrl, setMediaUrl] = useState('');
-  const [mediaName, setMediaName] = useState('');
-  const [mediaMode, setMediaMode] = useState('synthetic');
+  const [liveSessionId, setLiveSessionId] = useState(() => window.localStorage.getItem('neurova:last-live-session') || '');
+  const [liveCaptureActive, setLiveCaptureActive] = useState(false);
+  const [liveReviewError, setLiveReviewError] = useState('');
   const chatEndRef = useRef(null);
 
   useEffect(() => {
@@ -172,6 +183,35 @@ function App() {
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages]);
+
+  useEffect(() => {
+    if (!liveSessionId) return undefined;
+    let disposed = false;
+    fetch(`${liveApiBaseUrl}/api/live-sessions/${liveSessionId}/events?after=0`)
+      .then(async (response) => {
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.detail || `Could not restore saved evidence (${response.status}).`);
+        }
+        return response.json();
+      })
+      .then((result) => {
+        if (disposed) return;
+        setEvents((current) => {
+          const existingIds = new Set(current.map((item) => item.id));
+          return [...current, ...result.events.filter((item) => !existingIds.has(item.id))];
+        });
+      })
+      .catch((error) => {
+        if (!disposed) {
+          setChatMessages((current) => [...current, {
+            role: 'assistant',
+            text: `Could not restore the last saved video evidence: ${error.message}`,
+          }]);
+        }
+      });
+    return () => { disposed = true; };
+  }, []);
 
   const timeString = `${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
   const plannedFollowUpDate = followUpDays
@@ -190,22 +230,89 @@ function App() {
   };
 
   const endSession = () => {
+    if (liveCaptureActive) {
+      setChatMessages((current) => [...current, {
+        role: 'assistant',
+        text: 'Stop and save the live camera capture before ending the case session.',
+      }]);
+      return;
+    }
     setSessionRunning(false);
     setSessionEnded(true);
     setWorkflowStep(2);
   };
 
-  const verifyEvent = (id) => {
+  const verifyEvent = async (id) => {
+    const target = events.find((event) => event.id === id);
+    if (!target) return false;
+    const detail = reviewEvent?.id === id && reviewEditing ? reviewDetail : target.detail;
+    setLiveReviewError('');
+    if (target.evidenceUrl && (target.sessionId || liveSessionId)) {
+      try {
+        const response = await fetch(`${liveApiBaseUrl}/api/live-sessions/${target.sessionId || liveSessionId}/events/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'verified', detail }),
+        });
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.detail || `Review update failed (${response.status}).`);
+        }
+      } catch (error) {
+        setLiveReviewError(error.message || 'Could not save this review decision.');
+        return false;
+      }
+    }
     const updatedEvents = events.map((event) => event.id === id
-      ? { ...event, status: 'verified', detail: reviewEvent?.id === id && reviewEditing ? reviewDetail : event.detail }
+      ? { ...event, status: 'verified', detail }
       : event);
     setEvents(updatedEvents);
     if (workflowStep >= 3) setDraftText(buildDraftNote(updatedEvents));
     setDraftSaved(false);
+    return true;
   };
 
-  const rejectEvent = (id) => {
+  const rejectEvent = async (id) => {
+    const target = events.find((event) => event.id === id);
+    if (target?.evidenceUrl && (target.sessionId || liveSessionId)) {
+      setLiveReviewError('');
+      try {
+        const response = await fetch(`${liveApiBaseUrl}/api/live-sessions/${target.sessionId || liveSessionId}/events/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'rejected' }),
+        });
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.detail || `Review update failed (${response.status}).`);
+        }
+      } catch (error) {
+        setLiveReviewError(error.message || 'Could not save this review decision.');
+        return false;
+      }
+    }
     setEvents((current) => current.map((event) => event.id === id ? { ...event, status: 'rejected' } : event));
+    return true;
+  };
+
+  const receiveLiveEvidence = (event) => {
+    setEvents((current) => current.some((item) => item.id === event.id) ? current : [event, ...current]);
+    const timeLabel = event.mediaTimeSeconds == null
+      ? new Date(event.time).toLocaleTimeString()
+      : formatVideoOffset(event.mediaTimeSeconds);
+    setChatMessages((current) => current.some((item) => item.evidenceId === event.id)
+      ? current
+      : [...current, {
+        role: 'assistant',
+        evidenceId: event.id,
+        text: `Frame at ${timeLabel} flagged for clinician review: ${event.detail}`,
+      }]);
+  };
+
+  const rememberLiveSession = (id) => {
+    if (!id) return;
+    window.localStorage.setItem('neurova:last-live-session', id);
+    setLiveSessionId(id);
   };
 
   const openReview = (event, editing = false) => {
@@ -440,21 +547,34 @@ function App() {
     setSelectedFollowUpId(record.id);
   };
 
-  const handleMediaUpload = (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    if (mediaUrl) URL.revokeObjectURL(mediaUrl);
-    setMediaUrl(URL.createObjectURL(file));
-    setMediaName(file.name);
-    setMediaMode('recording');
-  };
-
-  const sendMessage = (event, overrideText) => {
+  const sendMessage = async (event, overrideText) => {
     event?.preventDefault();
     const text = (overrideText ?? chatInput).trim();
     if (!text) return;
     setChatMessages((current) => [...current, { role: 'user', text }]);
     setChatInput('');
+    if (liveSessionId) {
+      try {
+        const recentObservations = events.filter((item) => item.evidenceUrl).slice(0, 10).map((item) => item.detail);
+        const response = await fetch(`${liveApiBaseUrl}/api/live-sessions/${liveSessionId}/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question: text, recent_observations: recentObservations }),
+        });
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.detail || `Assistant request failed (${response.status}).`);
+        }
+        const result = await response.json();
+        setChatMessages((current) => [...current, { role: 'assistant', text: result.answer }]);
+      } catch (error) {
+        setChatMessages((current) => [...current, {
+          role: 'assistant',
+          text: `Live assistant request failed: ${error.message || 'check the backend and model configuration.'}`,
+        }]);
+      }
+      return;
+    }
     window.setTimeout(() => {
       const normalized = text.toLowerCase();
       let response = 'I could not find a matching verified event. Please rephrase the question or review the surgical timeline.';
@@ -533,6 +653,7 @@ function App() {
             <div className="breadcrumb"><span>{activeWorkspace === 'followup' ? 'Follow-up' : ['Pre-op context', 'Live case', 'Review queue', 'Operative note', 'Case summary', 'Closeout & handover'][workflowStep]}</span><ChevronRight size={15} /><strong>OT-3</strong></div>
           </div>
           <div className="topbar-actions">
+            <span className="environment-badge"><i /> Demo · synthetic data</span>
             <div className={`session-clock ${sessionEnded ? 'ended' : ''}`}><span className="pulse" /><span>{workflowStep === 0 ? 'CASE NOT STARTED' : sessionEnded ? 'CASE ENDED' : 'CASE IN PROGRESS'}</span>{workflowStep > 0 && <strong>{timeString}</strong>}</div>
             <button className="icon-button" aria-label="Notifications" onClick={() => setNotifyOpen((value) => !value)}><Bell size={19} /><span className="notification-dot" /></button>
             {notifyOpen && (
@@ -662,25 +783,33 @@ function App() {
                 </div>
               )}
 
-              {activeTab === 'Media' && (
-                <div className="card media-card">
-                  <div className="card-header">
-                    <div><span className="eyebrow">Surgical capture</span><h2>{mediaMode === 'synthetic' ? 'Synthetic evidence demo' : 'Uploaded recording'}</h2></div>
-                    <div className="media-actions">
-                      {mediaUrl && <button className="upload-button" onClick={() => setMediaMode('synthetic')}>Synthetic demo</button>}
-                      <label className="upload-button">
-                        <Upload size={14} /> Upload recording
-                        <input type="file" accept="video/*" onChange={handleMediaUpload} />
-                      </label>
+              {(
+                <div style={{ display: activeTab === 'Media' ? 'block' : 'none' }}>
+                  <div className="card media-card">
+                    <div className="card-header">
+                      <div><span className="eyebrow">Operation video</span><h2>Play video with live local AI review</h2></div>
+                    </div>
+                    <div className="media-body video-analysis-body">
+                      <LiveVideoDemo
+                        onEvidence={receiveLiveEvidence}
+                        onSessionChange={rememberLiveSession}
+                        onActiveChange={setLiveCaptureActive}
+                        disabled={liveCaptureActive}
+                      />
                     </div>
                   </div>
-                  <div className="media-body">
-                    {mediaUrl && mediaMode === 'recording' ? (
-                      <video controls src={mediaUrl} className="media-player" />
-                    ) : (
-                      <SyntheticEvidenceReplay event={events.find((item) => item.status === 'pending') ?? events[0]} />
-                    )}
-                    {mediaName && mediaMode === 'recording' && <div className="media-file-name"><Video size={13} /> {mediaName}</div>}
+                  <div className="card media-card webcam-card">
+                    <div className="card-header">
+                      <div><span className="eyebrow">Optional laptop camera</span><h2>{liveCaptureActive ? 'Live video analysis active' : 'Webcam capture'}</h2></div>
+                    </div>
+                    <div className="media-body">
+                    <LiveCapture
+                      onEvidence={receiveLiveEvidence}
+                      onSessionChange={rememberLiveSession}
+                      onActiveChange={setLiveCaptureActive}
+                      disabled={liveCaptureActive}
+                    />
+                    </div>
                   </div>
                 </div>
               )}
@@ -696,7 +825,7 @@ function App() {
               <div className="assistant-card">
                 <div className="assistant-header">
                   <div className="ai-avatar"><Activity size={17} /></div>
-                  <div><h2>SurgiSync AI</h2><span><i /> Context active</span></div>
+                  <div><h2>Neurova assistant</h2><span><i /> {liveCaptureActive ? 'Local model live · video sampled' : liveSessionId ? 'Saved live-session context' : 'Demo context'}</span></div>
                   <button className="icon-button small" aria-label="Collapse assistant"><PanelLeftClose size={16} /></button>
                 </div>
                 <div className="suggestions">
@@ -737,7 +866,7 @@ function App() {
                     <button className={sessionRunning ? 'pause-button' : 'resume-button'} onClick={() => setSessionRunning((value) => !value)}>
                       {sessionRunning ? <><X size={16} /> Pause capture</> : <><Play size={16} /> Resume capture</>}
                     </button>
-                    <button className="end-button" onClick={endSession}>End session</button>
+                    <button className="end-button" onClick={endSession} disabled={liveCaptureActive} title={liveCaptureActive ? 'Stop live capture before ending the case' : undefined}>End session</button>
                   </>
                 )}
               </div>
@@ -843,7 +972,15 @@ function App() {
             </div>
             <div className="review-modal-body">
               <div className="evidence-preview">
-                <SyntheticEvidenceReplay key={reviewEvent.id} event={reviewEvent} />
+                {reviewEvent.evidenceUrl ? (
+                  <img
+                    className="captured-evidence-frame"
+                    src={`${liveApiBaseUrl}${reviewEvent.evidenceUrl}`}
+                    alt={`Captured frame for ${reviewEvent.title}`}
+                  />
+                ) : (
+                  <SyntheticEvidenceReplay key={reviewEvent.id} event={reviewEvent} />
+                )}
               </div>
               <div className="review-details">
                 <dl>
@@ -855,16 +992,19 @@ function App() {
                   </div>
                   <div><dt>Timestamp</dt><dd>{reviewEvent.time}</dd></div>
                   <div><dt>Source</dt><dd>{reviewEvent.source}</dd></div>
-                  <div><dt>Status</dt><dd><span className={reviewEvent.status === 'verified' ? 'status-verified' : 'status-review'}>{reviewEvent.status === 'verified' ? 'Verified' : 'Awaiting review'}</span></dd></div>
+                  <div><dt>Status</dt><dd><span className={reviewEvent.status === 'verified' ? 'status-verified' : 'status-review'}>{reviewEvent.status === 'verified' ? 'Verified' : reviewEvent.status === 'rejected' ? 'Rejected' : 'Awaiting review'}</span></dd></div>
                 </dl>
+                {liveReviewError && <p className="capture-error" role="alert">{liveReviewError}</p>}
               </div>
             </div>
-            {reviewEvent.status !== 'verified' && (
+            {reviewEvent.status === 'pending' && (
               <div className="review-actions">
                 <button className="reject-button" onClick={() => setReviewEvent(null)}>Keep pending</button>
-                <button className="approve-button" onClick={() => {
-                  verifyEvent(reviewEvent.id);
-                  setReviewEvent(null);
+                <button className="reject-button" onClick={async () => {
+                  if (await rejectEvent(reviewEvent.id)) setReviewEvent(null);
+                }}>Reject</button>
+                <button className="approve-button" onClick={async () => {
+                  if (await verifyEvent(reviewEvent.id)) setReviewEvent(null);
                 }}><Check size={15} /> {reviewEditing ? 'Save edit & accept' : 'Approve & verify'}</button>
               </div>
             )}

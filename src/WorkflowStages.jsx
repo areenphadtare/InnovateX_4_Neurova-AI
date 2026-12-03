@@ -89,7 +89,7 @@ export function ReviewQueue({ events, notePreview, onAccept, onReject, onEdit, o
             <article className="review-queue-item" key={event.id}>
               <div className="review-item-top"><span className="review-index">{String(index + 1).padStart(2, '0')}</span><time>{event.time}</time><span className="review-tag">Review required</span></div>
               <h4>{event.title}</h4><p>{event.detail}</p>
-              <div className="review-item-meta"><span>{event.source.toUpperCase()}</span><span>Confidence <strong>{event.confidence}%</strong></span><button className="source-button" onClick={() => onEvidence(event)}><Eye size={13} /> View evidence</button></div>
+              <div className="review-item-meta"><span>{event.source.toUpperCase()}</span><span>{event.confidence == null ? 'Confidence not scored' : <>Confidence <strong>{event.confidence}%</strong></>}</span><button className="source-button" onClick={() => onEvidence(event)}><Eye size={13} /> View evidence</button></div>
               <div className="review-item-actions">
                 <button className="approve-button" onClick={() => onAccept(event.id)}><Check size={14} /> Accept</button>
                 <button className="edit-action" onClick={() => onEdit(event)}>Edit</button>

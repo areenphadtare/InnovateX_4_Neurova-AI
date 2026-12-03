@@ -2,7 +2,7 @@
 
 > **Neurova** is a silent AI co-pilot for the operating theatre. It builds a source-labelled, time-stamped record of an operation, answers questions about the patient and the plan, and drafts the operative note for clinician review.
 
-**Status:** Hackathon prototype. Uses **synthetic data only**. Not a medical device, not clinically validated, and not for use in real patient care.
+**Status:** Hackathon prototype with synthetic patient context, local video playback/frame review, and an optional localhost camera pilot. Not a medical device, not clinically validated, and not for use in real patient care.
 
 ---
 
@@ -49,6 +49,9 @@ Neurova addresses this without any wearable device or extra work for the surgeon
 |---|---|
 | Patient context | Allergies, prior surgeries, planned implants, labs and team, each with a "last synced" time |
 | Live timeline | Events appear in real time with source chips, confidence and status badges |
+| Live video demo | Play a selected MP4/WebM while sampled frames are reviewed by the local model; timestamped review evidence is saved locally |
+| Live camera pilot | Browser preview and chunked local recording run alongside rate-limited local-model frame review |
+| Frame review | Flagged frames are stored separately and can be confirmed, edited or rejected by a clinician |
 | Tourniquet timer | Derived from the start timestamp, so a page refresh never resets it |
 | Implant tracker | Planned, opened and implanted are tracked separately |
 | Conflict detection | Disagreeing sources (for example audio says size 4, scanner says size 5) are flagged, not guessed |
@@ -93,27 +96,18 @@ Critical values (tourniquet duration, timestamps) are computed in code. The LLM 
 ## How It Works
 
 ```text
-HIMS / anaesthesia / implant scanner / audio / video (simulated feed)
-                    |
-                    v
-          Rules engine (no LLM)
-   confidence, dedup, validation, semantics
-                    |
-                    v
-   Append-only event ledger (SQLite) + audit log
-                    |
-          WebSocket broadcast
-                    v
-   Next.js dashboard: timeline, timer, Q&A (Neurova)
-                    |
-                    v
-      Review queue -> Note generator -> Validator
-                    |
-                    v
-        Editable note (Draft until clinician signs)
+Selected MP4/WebM -> local ordered upload -> browser playback + sampled JPEG frames
+                                                    |                |
+                                                    |        OpenCV dedup -> bounded analysis queue
+                                                    |                              |
+                                                    +-> localhost FastAPI <- loopback Ollama
+                                                               |
+                                       review-required frame + video offset saved locally
+                                                               |
+                                           React timeline/review queue and chat
 ```
 
-Principle: **save to the database first, then broadcast**, so no event is lost. The timeline keeps working even if the LLM, video or audio fails.
+Video writes and local-model analysis use separate request paths; disk writes run off the API event loop. OpenCV suppresses near-identical frames and a bounded queue drops excess work instead of building latency. The chatbot does not wait on recording writes. Model response time depends on the local inference hardware and model.
 
 ---
 
@@ -128,7 +122,7 @@ Neurova adapts to existing theatre infrastructure, since not every OT has a usab
 | 3. Procedure-video | Mode 1 plus read-only laparoscopic/endoscopic feed | Minimally invasive OTs |
 | 4. Full observation | All of the above plus approved room cameras | Fully equipped OTs |
 
-The prototype demonstrates Mode 1 with a scripted feed that simulates the other sources.
+The prototype has a synthetic timeline, selected-video playback with live frame review, and an optional browser-camera pilot. RTSP ingestion, VideoDB, HIMS, microphone capture/transcription, and hospital deployment are not implemented.
 
 ---
 
@@ -136,48 +130,31 @@ The prototype demonstrates Mode 1 with a scripted feed that simulates the other 
 
 | Layer | Technology |
 |---|---|
-| Design | Figma (variables, Smart Animate) |
-| Frontend | Next.js, TypeScript, Tailwind CSS, shadcn/ui, Zustand, Framer Motion, Lucide |
-| Backend | Python 3.12, FastAPI, Uvicorn, Pydantic |
-| Database | SQLite via SQLAlchemy (PostgreSQL planned) |
-| Real-time | FastAPI WebSockets |
-| Rules engine | Plain Python |
-| LLM | Any API model, temperature 0 to 0.2 (Neurova) |
-| Speech (optional) | Whisper |
-| Vision (optional) | OpenCV |
-| Testing | pytest, Playwright |
+| Frontend | React 18, Vite, custom CSS, Lucide |
+| Live-capture backend | Python, FastAPI, Uvicorn |
+| Frame processing | OpenCV and NumPy perceptual hash |
+| Vision and chat model | Locally installed Ollama vision model (configurable) |
+| Video and evidence storage | Local WebM/MP4 recording, JPEG evidence frames, JSONL review log |
+| Tests | Python `unittest`; Vite production build |
 
 ---
 
 ## Project Structure
 
 ```text
-neurova/
-├── frontend/
-│   ├── app/
-│   │   ├── preop/[id]/        # Pre-op context and identity gate
-│   │   ├── case/[id]/         # Live OT dashboard
-│   │   ├── review/[id]/       # End-of-case review queue
-│   │   ├── note/[id]/         # Operative note editor
-│   │   └── summary/[id]/      # Insights (optional)
-│   ├── components/            # StatusBadge, SourceChip, TimelineRow, ...
-│   ├── store/                 # Zustand store
-│   └── hooks/                 # useCaseSocket
-├── backend/
-│   ├── app/
-│   │   ├── main.py
-│   │   ├── api/               # cases, events, qa, notes, review, websocket
-│   │   ├── models/            # SQLAlchemy models
-│   │   ├── schemas/           # Pydantic contracts
-│   │   ├── services/          # event, qa (Neurova), note, audit
-│   │   ├── rules/             # confidence, dedup, validation, semantics
-│   │   └── ai/                # llm_client, event_extractor
-│   ├── data/
-│   │   ├── patient.json
-│   │   └── scripted_events.json
-│   └── tests/
-├── CONTRACTS.md
-└── README.md
+src/
+  App.jsx                    # Dashboard, timeline, chat, evidence review
+  LiveVideoDemo.jsx          # Selected-video playback, sampled-frame client, local evidence
+  LiveCapture.jsx            # Camera preview, local recording, sampled-frame client
+  SyntheticEvidenceReplay.jsx
+  WorkflowStages.jsx
+  styles.css
+backend/
+  main.py                    # FastAPI, OpenCV dedup, local-model adapter, local session storage
+  requirements.txt
+  .env.example
+  tests/test_live_pipeline.py
+  data/                      # Runtime recordings and flagged evidence (git-ignored)
 ```
 
 ---
@@ -189,7 +166,7 @@ neurova/
 - Node.js 20 or later
 - Python 3.12 or later
 - Git
-- An LLM API key (optional; the template note works without it)
+- Ollama and a locally installed compatible vision model to use live frame analysis
 
 ### 1. Clone
 
@@ -198,50 +175,49 @@ git clone <your-repo-url> neurova
 cd neurova
 ```
 
-### 2. Backend
+### 2. Frontend
 
 ```bash
-cd backend
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install fastapi "uvicorn[standard]" sqlalchemy pydantic pytest python-multipart
-cp .env.example .env             # add LLM_API_KEY if using the LLM
-uvicorn app.main:app --reload --port 8000
-```
-
-### 3. Frontend
-
-```bash
-cd frontend
 npm install
-npm run dev                      # http://localhost:3000
+npm run dev                      # Vite prints the local URL, usually http://localhost:5173
 ```
 
-### Environment variables
-
-```text
-LLM_API_KEY=            # optional
-LLM_MODEL=              # optional
-LLM_TEMPERATURE=0.1
-DATABASE_URL=sqlite:///./neurova.db
-NEXT_PUBLIC_API_URL=http://localhost:8000
-NEXT_PUBLIC_WS_URL=ws://localhost:8000
-```
+The synthetic interface runs without the live backend. To play a local video with frame review or start webcam capture, follow [Local On-Prem Synthetic Pilot](#local-on-prem-synthetic-pilot).
 
 ---
 
 ## Running the Demo
 
-1. Reset data: `POST /cases/{id}/reset`
-2. Open the pre-op screen and click **Verify identity**, then **Start case**.
-3. Ask Neurova: "Is the patient allergic to anything?" and "Which implant size was planned?"
-4. Start the simulated feed (`POST /cases/{id}/simulate`, or the hidden shortcut `Ctrl+Shift+S`).
-5. Watch the timeline fill, the tourniquet timer run and the implant conflict appear.
-6. Open the evidence drawer on the conflicting event.
-7. Go to the review queue and accept, edit and reject one item each.
-8. Generate the operative note and note the "Not documented" tokens.
-9. Optional: trigger **AI offline** and regenerate to see the template fallback.
-10. Sign off.
+1. Run `npm run dev` and open the local Vite URL.
+2. Explore the synthetic patient context, timeline, chat, and scripted evidence replay.
+3. For video playback with local-model frame review, run the backend using the steps below and choose a synthetic/de-identified MP4 or WebM in **Media**.
+4. Click **Start video + live agent**. The video is saved locally in ordered chunks, then plays while the local agent reviews sampled frames; the chatbot can be used during playback.
+5. Review the timestamped, saved frames in the review queue. The webcam pilot is an optional separate path.
+
+## Local On-Prem Synthetic Pilot
+
+The Media tab supports selected MP4/WebM playback and an optional browser-camera capture. For video playback, the app first saves the chosen file to the local backend in ordered chunks, then plays it while sending sampled frames to a local Ollama vision model. The model may create timestamped **review-required observations**; it must not be used for surgical instructions or autonomous clinical decisions.
+
+1. Install Ollama locally and obtain a vision model compatible with its `/api/chat` endpoint. For a synthetic development test, a small Ollama vision model such as `qwen2.5vl:3b` can be used if supported by your machine; this is not a clinically validated model. The prototype does not download models automatically.
+2. From the repository root, configure the local model endpoint and name:
+
+   ```powershell
+   py -m venv .venv
+   .\.venv\Scripts\python -m pip install -r backend\requirements.txt
+   Copy-Item backend\.env.example backend\.env
+   # Edit backend\.env and set NEUROVA_LOCAL_MODEL to the installed model name
+   # Keep NEUROVA_LOCAL_MODEL_URL on 127.0.0.1 for this prototype
+   .\.venv\Scripts\python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+   ```
+
+3. In a second terminal, run the frontend with `npm run dev`, open the local Vite URL, and select **Media**.
+4. Choose a synthetic/de-identified MP4 or WebM (up to 512 MB), then select **Start video + live agent**. The app verifies the local model, saves the recording under `backend/data/<session-id>/`, and starts playback with sampled-frame review. Use the chatbot while it plays.
+5. Stop analysis or let playback finish. Only frames flagged for review are saved separately, with the video offset; the review queue opens the exact saved frame. Clinician decisions are recorded in the same session directory and restored after a backend restart.
+6. To demonstrate laptop-camera capture instead, use the separate **Webcam capture** panel and grant camera permission. Audio is not captured.
+
+The browser sends recording chunks and sampled JPEG frames to separate backend routes. Recording writes run off the API event loop; frame analysis uses a single bounded background queue. OpenCV perceptual hashing, a four-second minimum interval, and queue backpressure suppress repeated or excess frames. Chat uses a separate request path and does not wait on video-file writes. Inference depends on the local server and model capacity; no response-time guarantee is implied.
+
+**Privacy and deployment boundary:** this adapter sends prompts and sampled frames only to a loopback Ollama endpoint and has no cloud-model fallback. It records browser video locally. Microphone/audio capture, RTSP/ONVIF, EHR/HIMS, authentication, role management, encryption-at-rest, retention controls, and clinical validation are not implemented. This remains a synthetic-data localhost prototype; do not use patient footage or expose the backend to a network. Hospital IT, privacy, clinical-safety, and regulatory review are mandatory before clinical deployment.
 
 ---
 
@@ -249,18 +225,17 @@ NEXT_PUBLIC_WS_URL=ws://localhost:8000
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | Service health |
-| `GET /cases/{id}` | Patient context and plan |
-| `POST /cases/{id}/start` | Start case (requires `identity_verified=true`) |
-| `GET /cases/{id}/events` | Timeline |
-| `POST /cases/{id}/events` | Ingest an event through the rules engine |
-| `PATCH /events/{id}/review` | Accept, edit or reject |
-| `POST /cases/{id}/qa` | Ask Neurova a question |
-| `POST /cases/{id}/note` | Generate the operative note |
-| `POST /cases/{id}/simulate` | Replay the scripted event feed |
-| `POST /cases/{id}/fail/{type}` | Inject a failure for demo purposes |
-| `POST /cases/{id}/reset` | Reset to a clean state |
-| `WS /ws/{case_id}` | Live event stream |
+| `GET /api/health` | Local-pilot backend and model configuration status |
+| `GET /api/health/agent` | Make a minimal request to verify the configured local model |
+| `POST /api/live-sessions` | Start a local video recording and frame-analysis session (`mime_type`: WebM or MP4) |
+| `POST /api/live-sessions/{id}/chunks?sequence=N` | Persist an ordered recording chunk |
+| `POST /api/live-sessions/{id}/frames` | Deduplicate and queue a sampled JPEG frame (optional `media_time_seconds` for video offsets) |
+| `GET /api/live-sessions/{id}/events` | Read observations awaiting clinician review |
+| `PATCH /api/live-sessions/{id}/events/{event}` | Persist a clinician confirmation or rejection |
+| `POST /api/live-sessions/{id}/chat` | Ask the documentation assistant using unconfirmed observations |
+| `POST /api/live-sessions/{id}/stop` | Finish the recording and drain the analysis worker |
+| `GET /api/live-sessions/{id}/recording` | Download the locally saved recording |
+| `GET /api/live-sessions/{id}/evidence/{event}` | View the saved frame for one observation |
 
 ---
 
@@ -281,59 +256,55 @@ NEXT_PUBLIC_WS_URL=ws://localhost:8000
 }
 ```
 
-**Statuses:** `planned`, `imported`, `ai_observed`, `review_required`, `confirmed`, `rejected`
+For the live-camera pilot, an observation includes an event ID, session ID, frame timestamp, model-generated description, `pending` review status, and an evidence-frame URL. Model confidence is not treated as a measured score.
 
-**Sources:** `hims`, `anaesthesia`, `barcode`, `audio`, `video`, `manual`
+**Live-pilot review statuses:** `pending`, `verified`, `rejected`
 
 **Core rules**
 
-- AI observations are drafts, never confirmed facts.
-- Confidence above 0.85 and low risk becomes `ai_observed`; 0.5 to 0.85 becomes `review_required`; below 0.5 is stored but hidden.
-- Numbers, laterality and implant sizes always require review.
-- Same event type within 30 seconds is merged into one event with multiple sources.
-- Events are append-only; edits create a new version and every change writes an audit row.
-- Rejected evidence cannot re-add the same event.
-- Semantic distinctions: mentioned is not administered, scanned is not implanted, planned is not implanted, requested is not used.
-- Missing information is written as "Not documented", never inferred.
+- AI observations remain unconfirmed until a clinician reviews them.
+- Live frame observations do not include a model confidence score.
+- A clinician decision is appended to the session review log.
+- The model is prompted not to diagnose, assess anatomy, judge correctness, or give procedural instructions.
+- Missing or uncertain visual information must not be presented as a fact.
 
 ---
 
 ## Edge Cases Handled
 
-- Wrong patient or laterality conflict (flagged, review required)
-- Planned procedure changed mid-surgery (original plan preserved)
-- Duplicate detections (merged)
-- Conflicting sources, such as implant size (flagged)
-- Out-of-order or late events after case end (flagged)
-- Video or audio lost (coverage-gap marker, no invented events)
-- HIMS data stale (last-synced time shown)
-- LLM unavailable or output fails validation (deterministic template note)
-- Browser refresh or reconnect (timer and timeline preserved, events queued locally)
-- Missing data (shown as "Not documented")
+- Repeated/near-identical sampled frames are skipped; excess work is dropped rather than queued without bound.
+- Out-of-order recording chunks are rejected.
+- Frame/model failures are reported in the capture UI and backend logs.
+- Saved recordings, flagged frames, and clinician decisions survive a backend restart.
+- The live agent cannot start until a local model name is configured and the Ollama endpoint responds.
+- The review screen distinguishes model observations from clinician-confirmed records.
 
 ---
 
 ## Testing
 
 ```bash
-# Backend
-cd backend && pytest
-
-# End-to-end
-cd frontend && npx playwright test
+# Build the frontend
+npm run build
 ```
 
-Key tests: each rule, duplicate and conflict handling, reject-then-redetect, Neurova out-of-scope questions, note validator catching an injected fake fact, and the full demo flow.
+On Windows PowerShell, run the focused backend tests with:
+
+```powershell
+.\.venv\Scripts\python -m unittest backend.tests.test_live_pipeline
+```
+
+The backend tests cover agent readiness, ordered recording writes, duplicate-frame suppression, saved evidence, and persistence of clinician review decisions.
 
 ---
 
 ## Prototype Limitations
 
-- All data is synthetic; there is no real HIMS integration.
-- Video and audio observations are simulated by a scripted feed unless the optional webcam and Whisper path is enabled.
-- A ceiling camera and microphone cannot capture every surgical detail; Neurova combines multiple sources and always requires clinician review.
-- No clinical validation, regulatory clearance or security certification.
-- Not for use in real patient care.
+- Patient/procedure context remains synthetic; there is no HIMS integration or case-identity service.
+- Live video review supports selected MP4/WebM files and an optional browser camera; there is no RTSP/camera gateway or VideoDB integration.
+- Sampled frames and chat requests are sent only to the loopback local-model endpoint; full recordings are stored locally by default.
+- The localhost pilot has no authentication, role management, encryption-at-rest, retention controls, or security certification.
+- No clinical validation or regulatory clearance; not for use in real patient care.
 
 ---
 
